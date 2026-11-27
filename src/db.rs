@@ -149,6 +149,11 @@ impl StoreData {
         if let Some(ref auth) = auth_val {
             let auth_str = serde_json::to_string(auth)?;
             write_private(&dir.join("auth.json"), &auth_str)?;
+        } else {
+            let auth_p = dir.join("auth.json");
+            if auth_p.exists() {
+                let _ = fs::remove_file(auth_p);
+            }
         }
         Ok(())
     }

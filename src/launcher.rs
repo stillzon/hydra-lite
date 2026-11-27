@@ -166,6 +166,88 @@ pub fn open_external(target: &str) -> Result<()> {
     Ok(())
 }
 
+#[cfg(target_os = "windows")]
+pub fn register_auth_protocol() {
+    let exe = match std::env::current_exe() {
+        Ok(p) => p,
+        Err(_) => return,
+    };
+    let exe_str = exe.display().to_string();
+    let cmd_val = format!("\"{}\" \"%1\"", exe_str);
+    let _ = Command::new("reg")
+        .args([
+            "add",
+            r"HKCU\Software\Classes\hydralauncher",
+            "/ve",
+            "/d",
+            "URL:Hydra Protocol",
+            "/f",
+        ])
+        .output();
+    let _ = Command::new("reg")
+        .args([
+            "add",
+            r"HKCU\Software\Classes\hydralauncher",
+            "/v",
+            "URL Protocol",
+            "/d",
+            "",
+            "/f",
+        ])
+        .output();
+    let _ = Command::new("reg")
+        .args([
+            "add",
+            r"HKCU\Software\Classes\hydralauncher\shell\open\command",
+            "/ve",
+            "/d",
+            &cmd_val,
+            "/f",
+        ])
+        .output();
+}
+
+#[cfg(target_os = "linux")]
+pub fn register_auth_protocol() {
+    let exe = std::env::var("APPIMAGE")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from)
+        .or_else(|| std::env::current_exe().ok());
+    let Some(exe_path) = exe else {
+        return;
+    };
+    let Some(data_home) = dirs::data_dir() else {
+        return;
+    };
+    let apps_dir = data_home.join("applications");
+    let _ = std::fs::create_dir_all(&apps_dir);
+    let desktop_path = apps_dir.join("hydra-lite-auth.desktop");
+    let content = format!(
+        "[Desktop Entry]\nType=Application\nName=Hydra Lite Auth\nExec=\"{}\" %u\nTerminal=false\nNoDisplay=true\nMimeType=x-scheme-handler/hydralauncher;x-scheme-handler/hydra-lite;\n",
+        exe_path.display()
+    );
+    if std::fs::write(&desktop_path, content).is_ok() {
+        let _ = Command::new("xdg-mime")
+            .args([
+                "default",
+                "hydra-lite-auth.desktop",
+                "x-scheme-handler/hydralauncher",
+            ])
+            .output();
+        let _ = Command::new("xdg-mime")
+            .args([
+                "default",
+                "hydra-lite-auth.desktop",
+                "x-scheme-handler/hydra-lite",
+            ])
+            .output();
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "windows")))]
+pub fn register_auth_protocol() {}
+
 pub fn launch_game(game: &Value, prefs: &Value) -> Result<String> {
     let title = game
         .get("title")

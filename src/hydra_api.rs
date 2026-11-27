@@ -717,6 +717,222 @@ impl HydraApiClient {
                 .to_string(),
         })
     }
+
+    pub async fn complete_auth_from_input(
+        &self,
+        raw: &str,
+    ) -> Result<(Value, Value, Vec<Value>)> {
+        let auth_val = decode_auth_input(raw)?;
+        let access = auth_val
+            .get("accessToken")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| anyhow!("Missing accessToken"))?
+            .to_string();
+
+        let me_url = format!("{}/profile/me", HYDRA_API_BASE);
+        let resp = self.client.get(&me_url).bearer_auth(&access).send().await?;
+        if !resp.status().is_success() {
+            return Err(anyhow!("Invalid or expired token (HTTP {})", resp.status()));
+        }
+        let me: Value = resp.json().await?;
+        let uid = me
+            .get("id")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| anyhow!("Profile missing user id"))?;
+
+        let mut user_obj = serde_json::Map::new();
+        user_obj.insert("id".to_string(), Value::String(uid.to_string()));
+        for k in [
+            "displayName",
+            "username",
+            "profileImageUrl",
+            "backgroundImageUrl",
+            "bio",
+            "email",
+            "subscription",
+        ] {
+            if let Some(v) = me.get(k) {
+                if !v.is_null() {
+                    user_obj.insert(k.to_string(), v.clone());
+                }
+            }
+        }
+        let user_val = Value::Object(user_obj);
+
+        let mut cloud_games = Vec::new();
+        for extra in ["", "&shop=launchbox"] {
+            let mut skip = 0usize;
+            loop {
+                let g_url = format!(
+                    "{}/profile/games?take=100&skip={}{}",
+                    HYDRA_API_BASE, skip, extra
+                );
+                let Ok(gres) = self.client.get(&g_url).bearer_auth(&access).send().await else {
+                    break;
+                };
+                if !gres.status().is_success() {
+                    break;
+                }
+                let Ok(arr) = gres.json::<Vec<Value>>().await else {
+                    break;
+                };
+                let count = arr.len();
+                cloud_games.extend(arr);
+                if count < 100 {
+                    break;
+                }
+                skip += 100;
+                if skip >= 1000 {
+                    break;
+                }
+            }
+        }
+
+        {
+            let mut guard = self.store.write().await;
+            guard.put(None, "auth", auth_val.clone());
+            guard.put(None, "user", user_val.clone());
+            let _ = guard.save();
+        }
+
+        Ok((auth_val, user_val, cloud_games))
+    }
+}
+
+fn percent_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(h), Some(l)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
+                out.push((h << 4) | l);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).to_string()
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn decode_b64(input: &str) -> Option<Vec<u8>> {
+    let clean: String = input
+        .chars()
+        .filter(|c| !c.is_whitespace() && *c != '=')
+        .map(|c| match c {
+            '-' => '+',
+            '_' => '/',
+            _ => c,
+        })
+        .collect();
+    if clean.is_empty() {
+        return None;
+    }
+    let val = |c: u8| -> Option<u32> {
+        match c {
+            b'A'..=b'Z' => Some((c - b'A') as u32),
+            b'a'..=b'z' => Some((c - b'a' + 26) as u32),
+            b'0'..=b'9' => Some((c - b'0' + 52) as u32),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    };
+    let bytes = clean.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len() * 3 / 4);
+    let mut i = 0;
+    while i < bytes.len() {
+        let b0 = val(bytes[i])?;
+        let b1 = val(*bytes.get(i + 1)?)?;
+        let b2 = bytes.get(i + 2).and_then(|c| val(*c));
+        let b3 = bytes.get(i + 3).and_then(|c| val(*c));
+        let triple = (b0 << 18) | (b1 << 12) | (b2.unwrap_or(0) << 6) | b3.unwrap_or(0);
+        out.push(((triple >> 16) & 0xff) as u8);
+        if b2.is_some() {
+            out.push(((triple >> 8) & 0xff) as u8);
+        }
+        if b3.is_some() {
+            out.push((triple & 0xff) as u8);
+        }
+        i += 4;
+    }
+    Some(out)
+}
+
+fn decode_auth_input(raw: &str) -> Result<Value> {
+    let trimmed = raw.trim().trim_matches('"').trim_matches('\'').trim();
+    if trimmed.is_empty() {
+        return Err(anyhow!("Paste a Hydra login URL, payload, or token"));
+    }
+
+    let candidate_json = if let Some(pos) = trimmed.find("payload=") {
+        let rest = &trimmed[pos + 8..];
+        let end = rest.find(['&', '#']).unwrap_or(rest.len());
+        let encoded = percent_decode(&rest[..end]);
+        let bytes = decode_b64(&encoded).ok_or_else(|| anyhow!("Invalid base64 payload"))?;
+        String::from_utf8(bytes).map_err(|_| anyhow!("Invalid UTF-8 in payload"))?
+    } else if trimmed.starts_with('{') {
+        trimmed.to_string()
+    } else if let Some(bytes) = decode_b64(trimmed) {
+        if let Ok(s) = String::from_utf8(bytes) {
+            if s.trim_start().starts_with('{') {
+                s
+            } else {
+                String::new()
+            }
+        } else {
+            String::new()
+        }
+    } else {
+        String::new()
+    };
+
+    if !candidate_json.is_empty() {
+        if let Ok(parsed) = serde_json::from_str::<Value>(&candidate_json) {
+            if let Some(access) = parsed.get("accessToken").and_then(|v| v.as_str()) {
+                let refresh = parsed
+                    .get("refreshToken")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let expires_in = parsed
+                    .get("expiresIn")
+                    .and_then(|v| v.as_i64())
+                    .unwrap_or(3600);
+                let exp = parsed
+                    .get("tokenExpirationTimestamp")
+                    .and_then(|v| v.as_i64())
+                    .unwrap_or_else(|| chrono::Utc::now().timestamp_millis() + expires_in * 1000);
+                return Ok(json!({
+                    "accessToken": access,
+                    "refreshToken": refresh,
+                    "tokenExpirationTimestamp": exp,
+                }));
+            }
+        }
+    }
+
+    if trimmed.split('.').count() == 3 && !trimmed.contains(char::is_whitespace) {
+        return Ok(json!({
+            "accessToken": trimmed,
+            "refreshToken": "",
+            "tokenExpirationTimestamp": chrono::Utc::now().timestamp_millis() + 3600_000,
+        }));
+    }
+
+    Err(anyhow!("Could not parse Hydra login link or token"))
 }
 
 fn strip_html(input: &str) -> String {

@@ -68,6 +68,24 @@ fn ensure_bundled_asset(name: &str, bytes: &[u8]) -> PathBuf {
     p
 }
 
+fn try_forward_auth_uri(uri: &str) -> bool {
+    let port_file = data_dir().join("auth_ipc.port");
+    let Ok(raw) = std::fs::read_to_string(port_file) else {
+        return false;
+    };
+    let Ok(port) = raw.trim().parse::<u16>() else {
+        return false;
+    };
+    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+    if let Ok(mut stream) = std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(250)) {
+        use std::io::Write;
+        let _ = stream.write_all(format!("{}\n", uri.trim()).as_bytes());
+        let _ = stream.flush();
+        return true;
+    }
+    false
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.iter().any(|a| a == "--migrate") {
@@ -83,6 +101,17 @@ fn main() {
                 std::process::exit(1);
             }
         }
+    }
+
+    let cli_auth_uri = args
+        .iter()
+        .find(|a| a.starts_with("hydralauncher://") || a.starts_with("hydra-lite://"))
+        .cloned();
+    if let Some(ref uri) = cli_auth_uri {
+        if try_forward_auth_uri(uri) {
+            return;
+        }
+        let _ = std::fs::write(data_dir().join("pending_auth_uri.txt"), uri.trim());
     }
 
     let store = StoreData::load_or_fresh();
@@ -162,6 +191,8 @@ enum BgEvent {
     Dl(DlEvent),
     Extracted(u64, Result<String, String>),
     Remigrated(Result<StoreData, String>),
+    AuthUriReceived(String),
+    AuthCompleted(Result<(Value, Value, Vec<Value>), String>),
 }
 
 #[derive(Debug, Clone)]
@@ -299,6 +330,11 @@ struct HydraApp {
     chat_sending: bool,
 
     settings_tab: SettingsTab,
+
+    show_auth_modal: bool,
+    auth_input: Entity<TextField>,
+    auth_busy: bool,
+    auth_status: Option<String>,
 }
 
 impl HydraApp {
@@ -350,6 +386,7 @@ impl HydraApp {
         let dl_folder_input = cx.new(|cx| TextField::new(cx, "Choose download folder...", dl_path_init.clone()));
         let page_jump = cx.new(|cx| TextField::new(cx, "Page #", ""));
         let friend_code_input = cx.new(|cx| TextField::new(cx, "Enter friend code or search name...", ""));
+        let auth_input = cx.new(|cx| TextField::new(cx, "Paste hydralauncher://auth?payload=... link or token...", ""));
         let protons = launcher::discover_protons(&proton_init);
 
         cx.subscribe(&global_search, |this, _, ev: &TextFieldEvent, cx| {
@@ -522,7 +559,48 @@ impl HydraApp {
             chat_loading: false,
             chat_sending: false,
             settings_tab: SettingsTab::General,
+            show_auth_modal: false,
+            auth_input,
+            auth_busy: false,
+            auth_status: None,
         };
+
+        let auth_in_ent = app.auth_input.clone();
+        cx.subscribe(&auth_in_ent, |this, _, ev: &TextFieldEvent, cx| {
+            if let TextFieldEvent::Submit(raw) = ev {
+                this.submit_auth_token(raw.clone(), cx);
+            }
+        })
+        .detach();
+
+        let tx_ipc = bg_tx.clone();
+        std::thread::spawn(move || {
+            use std::io::BufRead;
+            if let Ok(listener) = std::net::TcpListener::bind("127.0.0.1:0") {
+                if let Ok(addr) = listener.local_addr() {
+                    let _ = std::fs::write(data_dir().join("auth_ipc.port"), addr.port().to_string());
+                }
+                for stream in listener.incoming().flatten() {
+                    let mut reader = std::io::BufReader::new(stream);
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).is_ok() {
+                        let trimmed = line.trim().to_string();
+                        if !trimmed.is_empty() {
+                            let _ = tx_ipc.send(BgEvent::AuthUriReceived(trimmed));
+                        }
+                    }
+                }
+            }
+        });
+
+        let pending_file = data_dir().join("pending_auth_uri.txt");
+        if let Ok(pending_uri) = std::fs::read_to_string(&pending_file) {
+            let _ = std::fs::remove_file(&pending_file);
+            let u = pending_uri.trim().to_string();
+            if !u.is_empty() {
+                app.submit_auth_token(u, cx);
+            }
+        }
 
         if let Some(url) = app
             .store
@@ -981,7 +1059,120 @@ impl HydraApp {
                 }
                 Err(e) => self.toast = Some(format!("Sync failed: {}", e)),
             },
+            BgEvent::AuthUriReceived(uri) => {
+                self.submit_auth_token(uri, cx);
+            }
+            BgEvent::AuthCompleted(res) => {
+                self.auth_busy = false;
+                match res {
+                    Ok((auth_val, user_val, cloud_games)) => {
+                        self.store.put(None, "auth", auth_val);
+                        self.store.put(None, "user", user_val.clone());
+
+                        let mut added = 0usize;
+                        for g in cloud_games {
+                            if g.get("isDeleted").and_then(|v| v.as_bool()).unwrap_or(false) {
+                                continue;
+                            }
+                            let shop = g.get("shop").and_then(|v| v.as_str()).unwrap_or("steam");
+                            let oid = g.get("objectId").and_then(|v| v.as_str()).unwrap_or("");
+                            if oid.is_empty() {
+                                continue;
+                            }
+                            let key = format!("{}:{}", shop, oid);
+                            if self.store.get(Some("games"), &key).is_none() {
+                                self.store.put(Some("games"), &key, g);
+                                added += 1;
+                            }
+                        }
+
+                        self.persist_store();
+                        if let Some(url) = user_val
+                            .get("profileImageUrl")
+                            .and_then(|v| v.as_str())
+                            .map(String::from)
+                        {
+                            self.img_paths.remove("avatar");
+                            self.request_image("avatar".to_string(), url);
+                        }
+                        self.show_auth_modal = false;
+                        self.auth_status = None;
+                        self.auth_input.update(cx, |f, cx| f.set_value(String::new(), cx));
+
+                        let dname = user_val
+                            .get("displayName")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("User");
+                        self.toast = Some(if added > 0 {
+                            format!("Signed in as {} (+{} cloud games)", dname, added)
+                        } else {
+                            format!("Signed in as {}", dname)
+                        });
+                        self.toast_ticks = 0;
+
+                        let api = self.api.clone();
+                        let tx = self.bg_tx.clone();
+                        runtime().spawn(async move {
+                            let (data, chats) = tokio::join!(api.fetch_friends(), api.fetch_chats());
+                            let _ = tx.send(BgEvent::FriendsLoaded(data));
+                            let _ = tx.send(BgEvent::ChatsLoaded(chats));
+                        });
+                    }
+                    Err(e) => {
+                        self.auth_status = Some(format!("Sign in failed: {}", e));
+                        self.toast = Some(format!("Sign in failed: {}", e));
+                        self.toast_ticks = 0;
+                    }
+                }
+            }
         }
+    }
+
+    fn open_browser_auth(&mut self, cx: &mut Context<Self>) {
+        self.auth_status = Some("Browser opened — sign in and allow returning to Hydra, or paste the link/token below.".to_string());
+        let tx = self.bg_tx.clone();
+        runtime().spawn_blocking(move || {
+            launcher::register_auth_protocol();
+            let _ = launcher::open_external("https://auth.hydralauncher.gg/?lng=en");
+            let _ = tx;
+        });
+        cx.notify();
+    }
+
+    fn submit_auth_token(&mut self, raw: String, cx: &mut Context<Self>) {
+        if raw.trim().is_empty() {
+            self.auth_status = Some("Paste the hydralauncher://auth?payload=... link or token first.".to_string());
+            cx.notify();
+            return;
+        }
+        self.auth_busy = true;
+        self.auth_status = Some("Verifying account with Hydra...".to_string());
+        let api = self.api.clone();
+        let tx = self.bg_tx.clone();
+        runtime().spawn(async move {
+            let res = api
+                .complete_auth_from_input(&raw)
+                .await
+                .map_err(|e| format!("{:#}", e));
+            let _ = tx.send(BgEvent::AuthCompleted(res));
+        });
+        cx.notify();
+    }
+
+    fn sign_out(&mut self, cx: &mut Context<Self>) {
+        self.store.del(None, "auth");
+        self.store.del(None, "user");
+        self.friends = FriendsData::default();
+        self.chats.clear();
+        self.chat_messages.clear();
+        self.img_paths.remove("avatar");
+        if matches!(self.page, Page::Profile(_)) {
+            self.page = Page::Home;
+        }
+        self.persist_store();
+        self.toast = Some("Signed out".to_string());
+        self.toast_ticks = 0;
+        cx.notify();
     }
 
     fn persist_store(&mut self) {
@@ -1914,9 +2105,8 @@ impl HydraApp {
                     .hover(|s| s.bg(rgb(0x1a1a22)))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if my_id_click.is_empty() {
-                            this.navigate(Page::Settings, cx);
-                            this.toast = Some("Import Hydra DB in Settings to link your account".into());
-                            this.toast_ticks = 0;
+                            this.show_auth_modal = true;
+                            this.auth_status = None;
                             cx.notify();
                         } else {
                             this.open_profile(my_id_click.clone(), cx);
@@ -1942,8 +2132,8 @@ impl HydraApp {
                             .child(
                                 div()
                                     .text_xs()
-                                    .text_color(rgb(0x8a8d9a))
-                                    .child(if has_account { "View Profile ›" } else { "Not signed in" }),
+                                    .text_color(if has_account { rgb(0x8a8d9a) } else { rgb(0xfacc15) })
+                                    .child(if has_account { "View Profile ›" } else { "Sign in ›" }),
                             ),
                     ),
             )
@@ -5440,7 +5630,131 @@ impl HydraApp {
 
         match self.settings_tab {
             SettingsTab::General => {
+                let my_id = self.my_user_id();
+                let signed_in = !my_id.is_empty();
+                let user_obj = self.store.get(None, "user");
+                let acc_name = user_obj
+                    .as_ref()
+                    .and_then(|u| u.get("displayName").and_then(|v| v.as_str()).map(String::from))
+                    .unwrap_or_else(|| "Guest".to_string());
+                let acc_init = acc_name
+                    .chars()
+                    .next()
+                    .unwrap_or('G')
+                    .to_uppercase()
+                    .to_string();
+                let my_id_acc = my_id.clone();
+
                 root = root
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_4()
+                            .p_5()
+                            .rounded(px(10.))
+                            .bg(rgb(0x14141a))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_3()
+                                    .child(self.render_avatar("avatar", &acc_init, 42., 7., Some(signed_in)))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(2.))
+                                            .child(
+                                                div()
+                                                    .text_sm()
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(rgb(0xf5f5f7))
+                                                    .child(if signed_in {
+                                                        format!("Hydra Account  •  {}", acc_name)
+                                                    } else {
+                                                        "Hydra Account  •  Not signed in".to_string()
+                                                    }),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(rgb(0x848794))
+                                                    .child(if signed_in {
+                                                        format!("ID: {}  •  Cloud library, friends & chat active", my_id)
+                                                    } else {
+                                                        "Sign in via browser or token to sync library, friends, and chat".to_string()
+                                                    }),
+                                            ),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .when(signed_in, |el| {
+                                        el.child(
+                                            div()
+                                                .id("set-view-prof")
+                                                .px_3()
+                                                .py_2()
+                                                .rounded(px(7.))
+                                                .bg(rgb(0x212128))
+                                                .border_1()
+                                                .border_color(rgba(0xffffff1c))
+                                                .text_xs()
+                                                .text_color(rgb(0xf0f1f7))
+                                                .cursor_pointer()
+                                                .hover(|s| s.bg(rgb(0x2c2c37)))
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.open_profile(my_id_acc.clone(), cx);
+                                                }))
+                                                .child("View Profile"),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("set-signout")
+                                                .px_3()
+                                                .py_2()
+                                                .rounded(px(7.))
+                                                .bg(rgba(0xf257671f))
+                                                .border_1()
+                                                .border_color(rgba(0xf2576760))
+                                                .text_xs()
+                                                .text_color(rgb(0xf25767))
+                                                .cursor_pointer()
+                                                .hover(|s| s.bg(rgba(0xf2576734)))
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.sign_out(cx);
+                                                }))
+                                                .child("Sign Out"),
+                                        )
+                                    })
+                                    .when(!signed_in, |el| {
+                                        el.child(
+                                            div()
+                                                .id("set-signin")
+                                                .px_4()
+                                                .py_2()
+                                                .rounded(px(7.))
+                                                .bg(rgb(0xfacc15))
+                                                .text_xs()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(rgb(0x0a0a0c))
+                                                .cursor_pointer()
+                                                .hover(|s| s.bg(rgb(0xfde047)))
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.show_auth_modal = true;
+                                                    this.auth_status = None;
+                                                    cx.notify();
+                                                }))
+                                                .child("Sign in with Hydra"),
+                                        )
+                                    }),
+                            ),
+                    )
                     .child(
                         div()
                             .flex()
@@ -6348,6 +6662,207 @@ impl HydraApp {
                 ),
         )
     }
+    fn render_auth_modal(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        if !self.show_auth_modal {
+            return None;
+        }
+        Some(
+            div()
+                .id("auth-modal-backdrop")
+                .absolute()
+                .inset_0()
+                .bg(rgba(0x000000b8))
+                .flex()
+                .items_center()
+                .justify_center()
+                .p_6()
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .w(px(540.))
+                        .gap_4()
+                        .p_6()
+                        .rounded(px(12.))
+                        .bg(rgb(0x161620))
+                        .shadow_lg()
+                        .border_1()
+                        .border_color(rgba(0xffffff18))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap_1()
+                                        .child(
+                                            div()
+                                                .text_base()
+                                                .font_weight(FontWeight::BOLD)
+                                                .text_color(rgb(0xffffff))
+                                                .child("Sign in to Hydra"),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(rgb(0x8e919d))
+                                                .child("Access your profile, cloud library, friends, and chat"),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .id("authm-close")
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .size(px(28.))
+                                        .rounded(px(6.))
+                                        .bg(rgb(0x1f1f29))
+                                        .text_xs()
+                                        .text_color(rgb(0xc8cad4))
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(rgb(0x2c2c3a)))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.show_auth_modal = false;
+                                            this.auth_status = None;
+                                            cx.notify();
+                                        }))
+                                        .child("✕"),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap_2()
+                                .p_4()
+                                .rounded(px(9.))
+                                .bg(rgb(0x111118))
+                                .border_1()
+                                .border_color(rgba(0xffffff10))
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(0xf5f5f7))
+                                        .child("Option 1 — Browser Sign In"),
+                                )
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .min_w_0()
+                                        .whitespace_normal()
+                                        .line_height(px(18.))
+                                        .text_xs()
+                                        .text_color(rgb(0x9a9da8))
+                                        .child("Opens auth.hydralauncher.gg in your browser and registers the return handler automatically."),
+                                )
+                                .child(
+                                    div()
+                                        .pt_1()
+                                        .child(
+                                            div()
+                                                .id("authm-browser")
+                                                .w_full()
+                                                .py(px(10.))
+                                                .rounded(px(7.))
+                                                .bg(rgb(0xfacc15))
+                                                .text_center()
+                                                .text_xs()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(rgb(0x0a0a0c))
+                                                .cursor_pointer()
+                                                .hover(|s| s.bg(rgb(0xfde047)))
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.open_browser_auth(cx);
+                                                }))
+                                                .child("Open Hydra Login in Browser"),
+                                        ),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap_2()
+                                .p_4()
+                                .rounded(px(9.))
+                                .bg(rgb(0x111118))
+                                .border_1()
+                                .border_color(rgba(0xffffff10))
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(0xf5f5f7))
+                                        .child("Option 2 — Paste Callback Link or Token"),
+                                )
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .min_w_0()
+                                        .whitespace_normal()
+                                        .line_height(px(18.))
+                                        .text_xs()
+                                        .text_color(rgb(0x9a9da8))
+                                        .child("If your browser doesn't redirect back automatically, copy the hydralauncher://auth?payload=... URL or payload and paste it here."),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .pt_1()
+                                        .w_full()
+                                        .min_w_0()
+                                        .child(div().flex_1().min_w_0().child(self.auth_input.clone()))
+                                        .child(
+                                            div()
+                                                .id("authm-submit")
+                                                .flex_shrink_0()
+                                                .px_4()
+                                                .py_2()
+                                                .rounded(px(7.))
+                                                .bg(if self.auth_busy { rgb(0x2a2a38) } else { rgb(0xf0f1f7) })
+                                                .text_xs()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(if self.auth_busy { rgb(0x8e919d) } else { rgb(0x0a0a0c) })
+                                                .cursor_pointer()
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    if this.auth_busy {
+                                                        return;
+                                                    }
+                                                    let raw = this.auth_input.read(cx).value.clone();
+                                                    this.submit_auth_token(raw, cx);
+                                                }))
+                                                .child(if self.auth_busy { "Signing in..." } else { "Sign In" }),
+                                        ),
+                                ),
+                        )
+                        .when_some(self.auth_status.clone(), |el, st| {
+                            el.child(
+                                div()
+                                    .w_full()
+                                    .min_w_0()
+                                    .whitespace_normal()
+                                    .line_height(px(18.))
+                                    .px_3()
+                                    .py_2()
+                                    .rounded(px(6.))
+                                    .bg(rgba(0xfacc1518))
+                                    .text_xs()
+                                    .text_color(rgb(0xfde047))
+                                    .child(st),
+                            )
+                        }),
+                )
+                .into_any_element(),
+        )
+    }
+
     fn render_chat_icon(&self, dark: bool) -> impl IntoElement {
         let p = if dark {
             self.chat_icon_dark.clone()
@@ -6482,6 +6997,7 @@ impl Render for HydraApp {
                     ),
             )
             .when_some(self.render_download_modal(cx), |el, m| el.child(m))
+            .when_some(self.render_auth_modal(cx), |el, m| el.child(m))
             .when_some(self.render_context_menu(window, cx), |el, m| el.child(m))
             .when_some(self.render_delete_confirm(cx), |el, m| el.child(m))
             .when_some(self.toast.clone(), |el, msg| {
