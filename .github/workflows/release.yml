@@ -1,0 +1,42 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+jobs:
+  build-linux:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install Linux dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libfontconfig1-dev libfreetype6-dev libwayland-dev pkg-config libvulkan-dev
+      - name: Build release
+        run: cargo build --release
+      - name: Package tar.gz
+        run: |
+          mkdir -p dist/hydra-lite
+          cp target/release/hydra-lite dist/hydra-lite/
+          cp assets/hydra-lite-icon.png dist/hydra-lite/
+          tar -czf hydra-lite-linux-x86_64.tar.gz -C dist hydra-lite
+      - uses: actions/upload-artifact@v4
+        with:
+          name: hydra-lite-linux
+          path: hydra-lite-linux-x86_64.tar.gz
+
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build release
+        run: cargo build --release
+      - uses: actions/upload-artifact@v4
+        with:
+          name: hydra-lite-windows
+          path: target/release/hydra-lite.exe

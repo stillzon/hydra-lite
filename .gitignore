@@ -1,0 +1,8 @@
+/target
+/data
+/releases
+*.tar.gz
+*.AppImage
+*.exe
+.DS_Store
+Thumbs.db
